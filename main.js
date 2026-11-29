@@ -6,20 +6,31 @@ const {
   ipcMain,
   dialog,
   protocol,
+  net,
+  session,
   shell,
   clipboard,
   Tray,
   Menu,
-  nativeImage,
   nativeTheme,
   globalShortcut,
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const fsp = fs.promises;
-const { spawn, execFileSync } = require("child_process");
+const { pathToFileURL, fileURLToPath } = require("url");
 
-const { scan } = require("./scanner");
+const { createSettingsStore, sanitize, writeAtomic } = require("./lib/settings-store");
+const {
+  isInside,
+  isInsideAny,
+  renameNoClobber,
+  moveNoClobber,
+} = require("./lib/fs-ops");
+const { createChangeBatcher, createProjectWatcher } = require("./lib/watcher");
+const { detectEditors, openInEditor, openTerminal } = require("./lib/launch");
+const { createScanService } = require("./lib/scan-service");
+const { createImageCache } = require("./lib/images");
 const { thumbPathFor, captureSite } = require("./capture");
 
 const MIME = {
@@ -35,24 +46,25 @@ const MIME = {
   ".tiff": "image/tiff",
 };
 
-// Custom scheme so the renderer can stream local project images securely.
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: "local",
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-      bypassCSP: true,
-    },
-  },
-]);
+const APP_PAGE = path.join(__dirname, "renderer", "index.html");
+const APP_ICON = path.join(__dirname, "assets", "icon.ico");
+const SCREENSHOT_TTL = 7 * 24 * 60 * 60 * 1000;
 
-// On Linux/Wayland, global shortcuts are only delivered through the XDG portal.
-if (process.platform === "linux") {
-  app.commandLine.appendSwitch("enable-features", "GlobalShortcutsPortal");
-}
+// The ID Windows uses to group taskbar buttons and pick their icon. The
+// installed app must match build.appId (the installer's shortcuts use it).
+// Development runs get their own, so they are not mistaken for Electron.
+const APP_ID = app.isPackaged
+  ? "com.projectsdashboard.app"
+  : "com.projectsdashboard.app.dev";
+app.setAppUserModelId(APP_ID);
+
+// No default menu: the window is frameless and never shows one.
+Menu.setApplicationMenu(null);
+
+// Custom scheme so the renderer can show local project images.
+protocol.registerSchemesAsPrivileged([
+  { scheme: "local", privileges: { standard: true, secure: true } },
+]);
 
 // Packaged builds get their own user-data folder. This keeps an installed app
 // from inheriting settings written by a development run (same machine), and
@@ -64,27 +76,91 @@ if (app.isPackaged) {
   );
 }
 
+// Only one copy may run, so two copies never write the same settings.
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) app.quit();
+else
+  app.on("second-instance", () => {
+    if (app.isReady()) showWindow();
+  });
+
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+let store = null;
+let imageCache = null;
+const scanService = createScanService();
 
-const settingsPath = () => path.join(app.getPath("userData"), "settings.json");
+const screenshotDir = () => path.join(app.getPath("userData"), "thumbnails");
 
-function getSettings() {
-  try {
-    return JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
-  } catch {
-    return { roots: [], sort: "name", view: "grid" };
+// ---------- Which paths the window may act on ----------
+// Folders the user picked in a dialog or dropped on the window this session.
+const approvedDirs = new Set();
+
+function allowedBases() {
+  return [...store.get().roots, ...approvedDirs];
+}
+
+function assertAllowed(p) {
+  if (!isInsideAny(allowedBases(), p))
+    throw new Error("That path is outside your project folders");
+  return p;
+}
+
+// After a rename or move, an added folder lives at a new path.
+function approveRelocated(from, to) {
+  for (const root of store.get().roots) {
+    if (isInside(from, root))
+      approvedDirs.add(path.join(to, path.relative(from, root)));
   }
 }
 
-function saveSettings(s) {
+async function assertAllowedDir(p) {
+  assertAllowed(p);
+  if (!(await fsp.stat(p)).isDirectory()) throw new Error("Not a folder");
+  return p;
+}
+
+// ---------- IPC (only accepted from the app's own page) ----------
+function isAppUrl(url) {
   try {
-    fs.mkdirSync(path.dirname(settingsPath()), { recursive: true });
-    fs.writeFileSync(settingsPath(), JSON.stringify(s, null, 2));
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
+    return (
+      fileURLToPath(url.split(/[?#]/)[0]).toLowerCase() ===
+      APP_PAGE.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedSender(event) {
+  return !!(
+    mainWindow &&
+    event.sender === mainWindow.webContents &&
+    event.senderFrame &&
+    isAppUrl(event.senderFrame.url)
+  );
+}
+
+function handle(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedSender(event)) throw new Error("Untrusted sender");
+    return fn(...args);
+  });
+}
+
+function listen(channel, fn) {
+  ipcMain.on(channel, (event) => {
+    if (isTrustedSender(event)) fn();
+  });
+}
+
+// Turn thrown errors into { ok: false, error } results.
+async function attempt(fn) {
+  try {
+    return Object.assign({ ok: true }, await fn());
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 }
 
@@ -100,213 +176,14 @@ function safeJoin(base, name) {
   return path.join(base, clean);
 }
 
-// Open a terminal in the given directory. Cross-platform.
-function openInTerminal(dir) {
-  if (process.platform === "win32") {
-    // Windows Terminal first, falling back to a plain cmd window.
-    const wt = spawn("wt.exe", ["-d", dir], {
-      detached: true,
-      stdio: "ignore",
-    });
-    wt.on("error", () => {
-      const cmd = spawn(
-        "cmd.exe",
-        ["/c", "start", "cmd.exe", "/K", "cd", "/d", dir],
-        {
-          detached: true,
-          stdio: "ignore",
-          windowsHide: true,
-        },
-      );
-      cmd.on("error", () => {});
-      cmd.unref();
-    });
-    wt.unref();
-    return;
-  }
-
-  if (process.platform === "darwin") {
-    const child = spawn("open", ["-a", "Terminal", dir], {
-      detached: true,
-      stdio: "ignore",
-      cwd: dir,
-    });
-    child.on("error", () => {});
-    child.unref();
-    return;
-  }
-
-  // Linux / BSD: honour $TERMINAL, then try common terminal emulators.
-  // Passing cwd makes each emulator open on the project folder.
-  const candidates = [
-    process.env.TERMINAL,
-    "x-terminal-emulator",
-    "gnome-terminal",
-    "konsole",
-    "xfce4-terminal",
-    "kitty",
-    "alacritty",
-    "wezterm",
-    "xterm",
-  ].filter(Boolean);
-
-  const tryNext = (i) => {
-    if (i >= candidates.length) return;
-    let child;
-    try {
-      child = spawn(candidates[i], [], {
-        detached: true,
-        stdio: "ignore",
-        cwd: dir,
-      });
-    } catch {
-      tryNext(i + 1);
-      return;
-    }
-    child.on("error", () => tryNext(i + 1));
-    child.unref();
-  };
-  tryNext(0);
+// ---------- File dialogs ----------
+// Electron no longer lets Windows remember the last folder, so we do.
+function lastDialogDir() {
+  const dir = store.get().lastDialogDir;
+  return dir && fs.existsSync(dir) ? dir : app.getPath("documents");
 }
 
-// ---------- Editor integration ----------
-const EDITOR_CANDIDATES = [
-  {
-    id: "zed",
-    name: "Zed",
-    commands: ["zed"],
-    paths:
-      process.platform === "win32"
-        ? [
-            path.join(
-              process.env.LOCALAPPDATA || "",
-              "Programs",
-              "Zed",
-              "zed.exe",
-            ),
-            path.join(
-              process.env.LOCALAPPDATA || "",
-              "Programs",
-              "Zed",
-              "Zed.exe",
-            ),
-            path.join(process.env.LOCALAPPDATA || "", "Zed", "zed.exe"),
-            path.join(process.env.PROGRAMFILES || "", "Zed", "Zed.exe"),
-          ]
-        : [
-            "/usr/bin/zed",
-            "/usr/local/bin/zed",
-            "/snap/bin/zed",
-            "/opt/zed/zed",
-            "/opt/homebrew/bin/zed",
-            "/Applications/Zed.app/Contents/MacOS/zed",
-          ],
-  },
-  {
-    id: "code",
-    name: "VS Code",
-    commands: ["code"],
-    paths:
-      process.platform === "win32"
-        ? [
-            path.join(
-              process.env.LOCALAPPDATA || "",
-              "Programs",
-              "Microsoft VS Code",
-              "Code.exe",
-            ),
-          ]
-        : [
-            "/usr/bin/code",
-            "/usr/local/bin/code",
-            "/snap/bin/code",
-            "/usr/share/code/bin/code",
-            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
-          ],
-  },
-  {
-    id: "cursor",
-    name: "Cursor",
-    commands: ["cursor"],
-    paths:
-      process.platform === "win32"
-        ? [
-            path.join(
-              process.env.LOCALAPPDATA || "",
-              "Programs",
-              "cursor",
-              "Cursor.exe",
-            ),
-            path.join(
-              process.env.LOCALAPPDATA || "",
-              "Programs",
-              "Cursor",
-              "Cursor.exe",
-            ),
-          ]
-        : [
-            "/usr/bin/cursor",
-            "/usr/local/bin/cursor",
-            "/snap/bin/cursor",
-            "/opt/Cursor/cursor",
-            "/Applications/Cursor.app/Contents/MacOS/Cursor",
-          ],
-  },
-];
-
-function findExecutable(cmd) {
-  try {
-    const out = execFileSync(
-      process.platform === "win32" ? "where" : "which",
-      [cmd],
-      {
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    ).toString();
-    return (
-      out
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)[0] || null
-    );
-  } catch {
-    return null;
-  }
-}
-
-function detectEditors() {
-  const found = [];
-  for (const ed of EDITOR_CANDIDATES) {
-    let command = ed.paths.find((p) => p && fs.existsSync(p)) || null;
-    if (!command)
-      command = ed.commands.map(findExecutable).find(Boolean) || null;
-    if (command) found.push({ id: ed.id, name: ed.name, command });
-  }
-  return found;
-}
-
-function openInEditor(dir, editorId, commandOverride) {
-  let command =
-    commandOverride && commandOverride.trim() ? commandOverride.trim() : null;
-  if (!command) {
-    const editors = detectEditors();
-    if (!editors.length) return { ok: false, error: "No editor found" };
-    const ed = editors.find((e) => e.id === editorId) || editors[0];
-    command = ed.command;
-  }
-  try {
-    const child = spawn(command, [dir], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.on("error", () => {});
-    child.unref();
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-}
+const rememberDialogDir = (dir) => store.update({ lastDialogDir: dir });
 
 // ---------- Git remote ----------
 function normalizeRemote(url) {
@@ -318,6 +195,55 @@ function normalizeRemote(url) {
   if (ssh) return "https://" + ssh[1] + "/" + ssh[2].replace(/\.git$/i, "");
   if (/^https?:\/\//i.test(u)) return u.replace(/\.git$/i, "");
   return null;
+}
+
+// ---------- Auto-update (electron-updater over GitHub releases) ----------
+function sendToRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed())
+    mainWindow.webContents.send(channel, payload);
+}
+
+let updater = null;
+
+// Loaded on first use, so it adds nothing to startup time.
+function getUpdater() {
+  if (updater) return updater;
+  const { autoUpdater } = require("electron-updater");
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  const status = (payload) => sendToRenderer("update:status", payload);
+  autoUpdater.on("checking-for-update", () => status({ state: "checking" }));
+  autoUpdater.on("update-available", (info) =>
+    status({ state: "available", version: info && info.version }),
+  );
+  autoUpdater.on("update-not-available", () => status({ state: "none" }));
+  autoUpdater.on("download-progress", (p) =>
+    status({
+      state: "downloading",
+      percent: Math.round((p && p.percent) || 0),
+    }),
+  );
+  autoUpdater.on("update-downloaded", (info) =>
+    status({ state: "ready", version: info && info.version }),
+  );
+  autoUpdater.on("error", (err) =>
+    status({ state: "error", message: String((err && err.message) || err) }),
+  );
+  updater = autoUpdater;
+  return updater;
+}
+
+function initUpdater() {
+  if (!app.isPackaged) return; // updates only apply to installed builds
+  const check = () =>
+    getUpdater()
+      .checkForUpdates()
+      .catch(() => {});
+  // Check shortly after launch so the window exists to receive the result,
+  // then re-check periodically so a new release is noticed without a restart.
+  setTimeout(check, 3000);
+  setInterval(check, 6 * 60 * 60 * 1000);
 }
 
 // ---------- Tray + window ----------
@@ -333,12 +259,7 @@ function showWindow() {
 
 function createTray() {
   try {
-    let img = nativeImage.createFromPath(
-      path.join(__dirname, "assets", "icon-32.png"),
-    );
-    if (img.isEmpty()) return;
-    img = img.resize({ width: 16, height: 16 });
-    tray = new Tray(img);
+    tray = new Tray(APP_ICON); // Windows picks the right size from the .ico
     tray.setToolTip("Projects");
     tray.setContextMenu(
       Menu.buildFromTemplate([
@@ -356,13 +277,13 @@ function createTray() {
     );
     tray.on("click", showWindow);
   } catch {
-    /* tray not supported */
+    /* tray not available */
   }
 }
 
 function registerShortcuts() {
   try {
-    globalShortcut.register("CommandOrControl+Shift+D", () => {
+    globalShortcut.register("Control+Shift+D", () => {
       if (mainWindow && mainWindow.isVisible() && mainWindow.isFocused())
         mainWindow.hide();
       else showWindow();
@@ -373,170 +294,163 @@ function registerShortcuts() {
 }
 
 // ---------- Auto-detect projects (file watching) ----------
-const IGNORE_SEGMENTS = new Set([
-  "node_modules",
-  ".git",
-  ".svn",
-  ".hg",
-  "dist",
-  "build",
-  "out",
-  "target",
-  ".next",
-  ".nuxt",
-  ".cache",
-  ".turbo",
-  ".svelte-kit",
-  "coverage",
-  "__pycache__",
-  ".venv",
-  "venv",
-  "env",
-  "vendor",
-  ".idea",
-  ".vscode",
-  "bin",
-  "obj",
-]);
+const changeBatcher = createChangeBatcher({
+  canFlush: () =>
+    !!mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized(),
+  onFlush: (payload) => sendToRenderer("projects:changed", payload),
+});
+const projectWatcher = createProjectWatcher(changeBatcher);
 
-let watchers = [];
-let rescanTimer = null;
-
-function isIgnoredRel(rel) {
-  if (!rel) return false;
-  return String(rel)
-    .split(/[\\/]/)
-    .some((seg) => IGNORE_SEGMENTS.has(seg));
+// Save a patch, and watch the new folders if they changed.
+function updateSettings(patch) {
+  const before = JSON.stringify(store.get().roots);
+  const result = store.update(patch);
+  const roots = store.get().roots;
+  if (result.ok && JSON.stringify(roots) !== before) projectWatcher.start(roots);
+  return result;
 }
 
-function scheduleRescan() {
-  clearTimeout(rescanTimer);
-  rescanTimer = setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed())
-      mainWindow.webContents.send("projects:changed");
-  }, 1200);
-}
+// ---------- IPC ----------
+function registerSettingsIpc() {
+  handle("settings:get", () => store.get());
+  handle("settings:warning", () => store.takeWarning());
 
-function stopWatching() {
-  for (const w of watchers) {
-    try {
-      w.close();
-    } catch {}
-  }
-  watchers = [];
-}
-
-function startWatching(roots) {
-  stopWatching();
-  for (const root of roots || []) {
-    try {
-      const w = fs.watch(root, { recursive: true }, (event, filename) => {
-        if (isIgnoredRel(filename)) return;
-        scheduleRescan();
-      });
-      w.on("error", () => {});
-      watchers.push(w);
-    } catch {
-      // recursive watch unsupported (e.g. Linux) \u2014 watch the top level instead
-      try {
-        const w = fs.watch(root, () => scheduleRescan());
-        w.on("error", () => {});
-        watchers.push(w);
-      } catch {}
+  handle("settings:update", (patch) => {
+    if (patch && Array.isArray(patch.roots)) {
+      // The page may keep or remove folders, but can only add ones the user
+      // picked in a dialog or dropped on the window.
+      const known = new Set(
+        [...store.get().roots, ...approvedDirs].map((r) => r.toLowerCase()),
+      );
+      if (!patch.roots.every((r) => known.has(String(r).toLowerCase())))
+        return { ok: false, error: "That folder was not chosen by you" };
     }
-  }
-}
-
-function registerIpc() {
-  ipcMain.handle("settings:get", () => getSettings());
-  ipcMain.handle("settings:set", (e, s) => {
-    const before = getSettings();
-    const r = saveSettings(s);
-    const rootsChanged =
-      !!(s && Array.isArray(s.roots)) &&
-      JSON.stringify(s.roots) !== JSON.stringify(before.roots || []);
-    if (rootsChanged) startWatching(s.roots);
-    return r;
+    return updateSettings(patch);
   });
 
-  ipcMain.handle("settings:export", async () => {
-    try {
+  handle("settings:export", () =>
+    attempt(async () => {
       const r = await dialog.showSaveDialog(mainWindow, {
         title: "Export configuration",
-        defaultPath: "projects-dashboard-config.json",
+        defaultPath: path.join(
+          lastDialogDir(),
+          "projects-dashboard-config.json",
+        ),
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (r.canceled || !r.filePath) return { ok: false, canceled: true };
-      fs.writeFileSync(r.filePath, JSON.stringify(getSettings(), null, 2));
-      return { ok: true, path: r.filePath };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      writeAtomic(r.filePath, JSON.stringify(store.get(), null, 2));
+      rememberDialogDir(path.dirname(r.filePath));
+      return { path: r.filePath };
+    }),
+  );
 
-  ipcMain.handle("settings:import", async () => {
-    try {
+  handle("settings:import", () =>
+    attempt(async () => {
       const r = await dialog.showOpenDialog(mainWindow, {
         title: "Import configuration",
+        defaultPath: lastDialogDir(),
         properties: ["openFile"],
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (r.canceled || !r.filePaths.length)
         return { ok: false, canceled: true };
-      const data = JSON.parse(fs.readFileSync(r.filePaths[0], "utf8"));
-      if (!data || typeof data !== "object")
-        return { ok: false, error: "Invalid file" };
-      const merged = Object.assign(getSettings(), data);
-      saveSettings(merged);
-      return { ok: true, settings: merged };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      const raw = await fsp.readFile(r.filePaths[0], "utf8");
+      const data = sanitize(JSON.parse(raw.replace(/^﻿/, "")));
+      if (!Object.keys(data).length)
+        return { ok: false, error: "Not a configuration file" };
 
-  ipcMain.handle("folder:choose", async (e, multi) => {
+      // An editor command is a program that will be run, so ask first.
+      if (
+        data.editorCommand &&
+        data.editorCommand !== store.get().editorCommand
+      ) {
+        const answer = await dialog.showMessageBox(mainWindow, {
+          type: "warning",
+          message: "Use the imported editor command?",
+          detail: `This configuration runs the following program when you open a project:\n\n${data.editorCommand}`,
+          buttons: ["Don't use it", "Use it"],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        if (answer.response !== 1) delete data.editorCommand;
+      }
+
+      const saved = updateSettings(data);
+      if (!saved.ok) return saved;
+      rememberDialogDir(path.dirname(r.filePaths[0]));
+      return {};
+    }),
+  );
+}
+
+function registerProjectIpc() {
+  handle("folder:choose", async (multi) => {
     const properties = ["openDirectory"];
     if (multi !== false) properties.push("multiSelections");
     const r = await dialog.showOpenDialog(mainWindow, {
       title: multi === false ? "Choose a folder" : "Choose project folders",
       buttonLabel: "Add",
+      defaultPath: lastDialogDir(),
       properties,
     });
-    return r.canceled ? [] : r.filePaths;
+    if (r.canceled || !r.filePaths.length) return [];
+    for (const dir of r.filePaths) approvedDirs.add(dir);
+    rememberDialogDir(path.dirname(r.filePaths[0]));
+    return r.filePaths;
   });
 
-  ipcMain.handle("projects:scan", (e, roots) => {
-    const s = getSettings();
-    return scan(Array.isArray(roots) ? roots : [], {
-      git: s.gitEnabled !== false,
-    });
-  });
-
-  ipcMain.handle("shell:open-remote", (e, url) => {
+  handle("folder:dropped", async (p) => {
     try {
+      if (!p || !(await fsp.stat(p)).isDirectory()) return null;
+    } catch {
+      return null;
+    }
+    approvedDirs.add(p);
+    return p;
+  });
+
+  const scanOptions = () => ({ git: store.get().gitEnabled !== false });
+
+  handle("projects:scan", () =>
+    scanService.scan(store.get().roots, scanOptions()),
+  );
+
+  handle("projects:refresh", (request) => {
+    const known = Array.isArray(request && request.known) ? request.known : [];
+    const changes = Array.isArray(request && request.changes)
+      ? request.changes
+      : [];
+    return scanService.refresh(
+      { roots: store.get().roots, known, changes },
+      scanOptions(),
+    );
+  });
+
+  handle("shell:open-remote", (url) =>
+    attempt(async () => {
       const web = normalizeRemote(url);
       if (!web) return { ok: false, error: "No repository URL" };
-      shell.openExternal(web);
-      return { ok: true, url: web };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      await shell.openExternal(web);
+      return { url: web };
+    }),
+  );
 
   // Capture live-site screenshots to use as thumbnails (main process only).
-  ipcMain.handle("thumbs:get", async (e, items) => {
-    const s = getSettings();
-    if (s.captureScreenshots === false) return { ok: false, disabled: true };
-    const dir = path.join(app.getPath("userData"), "thumbnails");
-    const ttl = 7 * 24 * 60 * 60 * 1000;
+  handle("thumbs:get", async (items) => {
+    if (store.get().captureScreenshots === false)
+      return { ok: false, disabled: true };
     const thumbs = {};
     for (const it of (Array.isArray(items) ? items : []).slice(0, 10)) {
       if (!it || !it.path || typeof it.url !== "string") continue;
       if (!/^https?:\/\//i.test(it.url)) continue;
-      const file = thumbPathFor(dir, it.url);
+      const file = thumbPathFor(screenshotDir(), it.url);
       try {
-        const st = fs.statSync(file);
-        if (Date.now() - st.mtimeMs < ttl) {
+        const st = await fsp.stat(file);
+        if (Date.now() - st.mtimeMs < SCREENSHOT_TTL) {
           thumbs[it.path] = file;
           continue;
         }
@@ -549,142 +463,222 @@ function registerIpc() {
     return { ok: true, thumbs };
   });
 
-  ipcMain.handle("thumbs:clear", async () => {
-    try {
-      const dir = path.join(app.getPath("userData"), "thumbnails");
-      await fsp.rm(dir, { recursive: true, force: true });
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+  handle("thumbs:clear", () =>
+    attempt(async () => {
+      await fsp.rm(screenshotDir(), { recursive: true, force: true });
+    }),
+  );
+}
 
-  ipcMain.handle("fs:create-folder", async (e, { parentPath, name }) => {
-    try {
-      const full = safeJoin(parentPath, name);
+function registerFileIpc() {
+  handle("fs:create-folder", ({ parentPath, name }) =>
+    attempt(async () => {
+      const full = safeJoin(assertAllowed(parentPath), name);
       await fsp.mkdir(full);
-      return { ok: true, path: full };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      return { path: full };
+    }),
+  );
 
-  ipcMain.handle("fs:create-file", async (e, { dirPath, name, content }) => {
-    try {
-      const full = safeJoin(dirPath, name);
+  handle("fs:create-file", ({ dirPath, name, content }) =>
+    attempt(async () => {
+      const full = safeJoin(assertAllowed(dirPath), name);
       await fsp.writeFile(full, content || "", { flag: "wx" });
-      return { ok: true, path: full };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      return { path: full };
+    }),
+  );
 
-  ipcMain.handle("fs:create-project", async (e, { parentPath, name }) => {
-    try {
-      const full = safeJoin(parentPath, name);
+  handle("fs:create-project", ({ parentPath, name }) =>
+    attempt(async () => {
+      const full = safeJoin(assertAllowed(parentPath), name);
       await fsp.mkdir(full);
       await fsp.writeFile(path.join(full, "README.md"), `# ${name}\n\n`, {
         flag: "wx",
       });
-      return { ok: true, path: full };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+      return { path: full };
+    }),
+  );
 
-  ipcMain.handle("fs:rename", async (e, { targetPath, newName }) => {
-    try {
-      const dest = safeJoin(path.dirname(targetPath), newName);
-      await fsp.rename(targetPath, dest);
-      return { ok: true, path: dest };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
+  handle("fs:rename", ({ targetPath, newName }) =>
+    attempt(async () => {
+      const from = assertAllowed(targetPath);
+      const dest = safeJoin(path.dirname(from), newName);
+      await renameNoClobber(from, dest);
+      approveRelocated(from, dest);
+      return { path: dest };
+    }),
+  );
 
-  ipcMain.handle("fs:move", async (e, { targetPath }) => {
-    try {
+  handle("fs:move", ({ targetPath }) =>
+    attempt(async () => {
+      const from = assertAllowed(targetPath);
       const r = await dialog.showOpenDialog(mainWindow, {
         title: "Move to…",
         buttonLabel: "Move here",
+        defaultPath: lastDialogDir(),
         properties: ["openDirectory"],
       });
       if (r.canceled || !r.filePaths.length)
         return { ok: false, canceled: true };
-      const dest = path.join(r.filePaths[0], path.basename(targetPath));
-      try {
-        await fsp.rename(targetPath, dest);
-      } catch (err) {
-        if (err.code === "EXDEV") {
-          await fsp.cp(targetPath, dest, { recursive: true });
-          await fsp.rm(targetPath, { recursive: true, force: true });
-        } else {
-          throw err;
-        }
-      }
-      return { ok: true, path: dest };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
-
-  ipcMain.handle("fs:trash", async (e, targetPath) => {
-    try {
-      await shell.trashItem(targetPath);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
-
-  ipcMain.handle("clipboard:write", (e, text) => {
-    clipboard.writeText(String(text == null ? "" : text));
-    return { ok: true };
-  });
-
-  ipcMain.handle("editor:detect", () =>
-    detectEditors().map((x) => ({ id: x.id, name: x.name })),
-  );
-  ipcMain.handle("editor:open", (e, { dir, editor, command }) =>
-    openInEditor(dir, editor, command),
+      rememberDialogDir(r.filePaths[0]);
+      const dest = path.join(r.filePaths[0], path.basename(from));
+      await moveNoClobber(from, dest);
+      approveRelocated(from, dest);
+      return { path: dest };
+    }),
   );
 
-  ipcMain.handle("theme:get", () => ({
-    system: nativeTheme.shouldUseDarkColors ? "dark" : "light",
-  }));
-
-  ipcMain.handle("shell:open-path", (e, p) => shell.openPath(p));
-  ipcMain.handle("shell:reveal", (e, p) => shell.showItemInFolder(p));
-  ipcMain.handle("shell:open-terminal", (e, p) => {
-    openInTerminal(p);
-    return { ok: true };
-  });
-
-  ipcMain.handle("shell:open-external", (e, url) => {
-    try {
-      const u = String(url || "");
-      if (!/^https?:\/\//i.test(u)) return { ok: false, error: "Invalid URL" };
-      shell.openExternal(u);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  });
-
-  ipcMain.on("window:minimize", () => mainWindow && mainWindow.minimize());
-  ipcMain.on("window:maximize", () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    else mainWindow.maximize();
-  });
-  ipcMain.on("window:close", () => mainWindow && mainWindow.close());
-  ipcMain.handle(
-    "window:is-maximized",
-    () => !!(mainWindow && mainWindow.isMaximized()),
+  handle("fs:trash", (targetPath) =>
+    attempt(async () => {
+      await shell.trashItem(assertAllowed(targetPath));
+    }),
   );
 }
 
+function registerShellIpc() {
+  handle("clipboard:write", (text) =>
+    attempt(async () => {
+      await clipboard.writeText(String(text == null ? "" : text));
+    }),
+  );
+
+  handle("editor:detect", async () =>
+    (await detectEditors({ fresh: true })).map((x) => ({
+      id: x.id,
+      name: x.name,
+    })),
+  );
+
+  // The editor and any custom command come from saved settings, not the page.
+  handle("editor:open", (dir) =>
+    attempt(async () => {
+      await assertAllowedDir(dir);
+      const s = store.get();
+      return openInEditor(dir, s.editor, s.editorCommand);
+    }),
+  );
+
+  // Folders only: opening a file this way could run a program.
+  handle("shell:open-path", (p) =>
+    attempt(async () => {
+      const error = await shell.openPath(await assertAllowedDir(p));
+      if (error) return { ok: false, error };
+    }),
+  );
+
+  handle("shell:reveal", (p) =>
+    attempt(async () => {
+      shell.showItemInFolder(assertAllowed(p));
+    }),
+  );
+
+  handle("shell:open-terminal", (p) =>
+    attempt(async () => openTerminal(await assertAllowedDir(p))),
+  );
+
+  handle("shell:open-external", (url) =>
+    attempt(async () => {
+      const u = String(url || "");
+      if (!/^https?:\/\//i.test(u)) return { ok: false, error: "Invalid URL" };
+      await shell.openExternal(u);
+    }),
+  );
+}
+
+function registerAppIpc() {
+  handle("app:info", () => ({
+    name: app.getName(),
+    version: app.getVersion(),
+    packaged: app.isPackaged,
+  }));
+
+  const installedOnly = () => ({
+    ok: false,
+    error: "Updates are only available in the installed app",
+  });
+
+  handle("update:check", async () => {
+    if (!app.isPackaged) return installedOnly();
+    return attempt(async () => {
+      const r = await getUpdater().checkForUpdates();
+      return {
+        version: (r && r.updateInfo && r.updateInfo.version) || null,
+      };
+    });
+  });
+
+  handle("update:download", async () => {
+    if (!app.isPackaged) return installedOnly();
+    return attempt(async () => {
+      await getUpdater().downloadUpdate();
+    });
+  });
+
+  handle("update:install", () => {
+    if (!app.isPackaged) return installedOnly();
+    isQuitting = true;
+    setImmediate(() => getUpdater().quitAndInstall());
+    return { ok: true };
+  });
+
+  listen("window:minimize", () => mainWindow.minimize());
+  listen("window:maximize", () => {
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  listen("window:close", () => mainWindow.close());
+  handle("window:is-maximized", () => mainWindow.isMaximized());
+}
+
+// ---------- local:// images ----------
+// Serves only images, and only from project folders or the screenshot cache.
+async function serveImage(request) {
+  try {
+    const url = new URL(request.url);
+    const file = path.resolve(
+      decodeURIComponent(url.pathname.replace(/^\//, "")),
+    );
+    const type = MIME[path.extname(file).toLowerCase()];
+    if (!type || !isInsideAny([...allowedBases(), screenshotDir()], file))
+      return new Response("Forbidden", { status: 403 });
+
+    const served = await imageCache.thumbnailFor(file);
+    const res = await net.fetch(pathToFileURL(served).toString());
+    return new Response(res.body, {
+      headers: {
+        "Content-Type":
+          served === file ? type : MIME[path.extname(served).toLowerCase()],
+      },
+    });
+  } catch {
+    return new Response("Not found", { status: 404 });
+  }
+}
+
+// ---------- Hardening ----------
+function hardenSessions() {
+  // The app's own page needs no web permissions.
+  session.defaultSession.setPermissionRequestHandler((wc, permission, done) =>
+    done(false),
+  );
+  session.defaultSession.setPermissionCheckHandler(() => false);
+}
+
+app.on("web-contents-created", (event, contents) => {
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-attach-webview", (e) => e.preventDefault());
+});
+
+// Theme values needed before the page can read its settings.
+function startupAppearance() {
+  const s = store.get();
+  const dark =
+    s.theme === "dark" ||
+    ((!s.theme || s.theme === "system") && nativeTheme.shouldUseDarkColors);
+  return { theme: dark ? "dark" : "light", accent: s.accent || "blue" };
+}
+
 function createWindow() {
+  const look = startupAppearance();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -692,32 +686,63 @@ function createWindow() {
     minHeight: 600,
     frame: false,
     show: false,
-    backgroundColor: "#e9ebf4",
+    backgroundColor: look.theme === "dark" ? "#0f1117" : "#e9ebf4",
     title: "Projects",
-    icon: path.join(__dirname, "assets", "icon-256.png"),
+    icon: APP_ICON,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
+      additionalArguments: [
+        `--initial-theme=${look.theme}`,
+        `--initial-accent=${look.accent.replace(/[^a-z]/g, "")}`,
+      ],
     },
   });
 
-  mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
+  // In development the running program is electron.exe, so name the taskbar
+  // icon explicitly. The installed app already has it inside its own .exe.
+  if (!app.isPackaged) {
+    mainWindow.setAppDetails({
+      appId: APP_ID,
+      appIconPath: APP_ICON,
+      appIconIndex: 0,
+    });
+  }
+
+  // The window only ever shows the app's own page (reloading it is allowed).
+  mainWindow.webContents.on("will-navigate", (e, url) => {
+    if (!isAppUrl(url)) e.preventDefault();
+  });
+
+  // Without a menu there is no developer-tools shortcut, so add one for dev.
+  if (!app.isPackaged) {
+    mainWindow.webContents.on("before-input-event", (e, input) => {
+      if (input.type === "keyDown" && input.key === "F12")
+        mainWindow.webContents.toggleDevTools();
+    });
+  }
+
+  mainWindow.loadFile(APP_PAGE);
   mainWindow.once("ready-to-show", () => mainWindow.show());
 
   mainWindow.on("maximize", () =>
-    mainWindow.webContents.send("window:maximized-changed", true),
+    sendToRenderer("window:maximized-changed", true),
   );
   mainWindow.on("unmaximize", () =>
-    mainWindow.webContents.send("window:maximized-changed", false),
+    sendToRenderer("window:maximized-changed", false),
   );
 
+  // Deliver any file changes that arrived while the window was out of sight.
+  mainWindow.on("show", () => changeBatcher.resume());
+  mainWindow.on("restore", () => changeBatcher.resume());
+
   // Close to tray, but only when a tray actually exists — otherwise closing
-  // would hide the window with no way to bring it back (common on Linux).
+  // would hide the window with no way to bring it back.
   mainWindow.on("close", (e) => {
-    if (!isQuitting && getSettings().closeToTray && tray) {
+    if (!isQuitting && store.get().closeToTray && tray) {
       e.preventDefault();
       mainWindow.hide();
     }
@@ -728,48 +753,44 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  protocol.handle("local", async (request) => {
-    try {
-      const url = new URL(request.url);
-      const filePath = decodeURIComponent(url.pathname.replace(/^\//, ""));
-      const data = await fsp.readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      return new Response(data, {
-        headers: { "Content-Type": MIME[ext] || "application/octet-stream" },
-      });
-    } catch {
-      return new Response("Not found", { status: 404 });
-    }
-  });
+if (isPrimaryInstance) {
+  app.whenReady().then(() => {
+    store = createSettingsStore(
+      path.join(app.getPath("userData"), "settings.json"),
+    );
+    imageCache = createImageCache(
+      path.join(app.getPath("userData"), "image-cache"),
+    );
 
-  registerIpc();
-  createWindow();
-  createTray();
-  registerShortcuts();
-  startWatching(getSettings().roots || []);
+    hardenSessions();
+    protocol.handle("local", serveImage);
+    registerSettingsIpc();
+    registerProjectIpc();
+    registerFileIpc();
+    registerShellIpc();
+    registerAppIpc();
+    createWindow();
+    createTray();
+    registerShortcuts();
+    projectWatcher.start(store.get().roots);
+    initUpdater();
+    setTimeout(() => imageCache.prune(), 15000);
 
-  nativeTheme.on("updated", () => {
-    if (mainWindow) {
-      mainWindow.webContents.send(
+    nativeTheme.on("updated", () => {
+      sendToRenderer(
         "theme:system-changed",
         nativeTheme.shouldUseDarkColors ? "dark" : "light",
       );
-    }
+    });
   });
-
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
-});
+}
 
 app.on("before-quit", () => {
   isQuitting = true;
 });
 app.on("will-quit", () => {
-  stopWatching();
-  globalShortcut.unregisterAll();
+  projectWatcher.stop();
+  scanService.stop();
+  if (app.isReady()) globalShortcut.unregisterAll();
 });
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
-});
+app.on("window-all-closed", () => app.quit());

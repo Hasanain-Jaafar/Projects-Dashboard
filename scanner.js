@@ -95,21 +95,54 @@ async function safeStat(dir) {
   }
 }
 
-async function readJson(dir, name) {
-  try {
-    const raw = await fsp.readFile(path.join(dir, name), 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return null;
+// File contents are cached between scans and only read again when the file's
+// size or modified time changes. Within one scan each file is checked once.
+const fileCache = new Map();
+const MAX_CACHED_FILES = 8000;
+let generation = 0;
+
+function cachedFile(file) {
+  let entry = fileCache.get(file);
+  if (entry && entry.generation === generation) return entry.loading;
+  if (!entry) {
+    if (fileCache.size >= MAX_CACHED_FILES) fileCache.clear();
+    entry = { stamp: null, value: null };
+    fileCache.set(file, entry);
   }
+  entry.generation = generation;
+  entry.loading = (async () => {
+    try {
+      const st = await fsp.stat(file);
+      const stamp = st.mtimeMs + ':' + st.size;
+      if (stamp !== entry.stamp) {
+        entry.value = { text: await fsp.readFile(file, 'utf8') };
+        entry.stamp = stamp;
+      }
+      return entry.value;
+    } catch {
+      entry.stamp = null;
+      return null;
+    }
+  })();
+  return entry.loading;
 }
 
 async function readText(dir, name) {
-  try {
-    return await fsp.readFile(path.join(dir, name), 'utf8');
-  } catch {
-    return null;
+  const value = await cachedFile(path.join(dir, name));
+  return value ? value.text : null;
+}
+
+async function readJson(dir, name) {
+  const value = await cachedFile(path.join(dir, name));
+  if (!value) return null;
+  if (!('json' in value)) {
+    try {
+      value.json = JSON.parse(value.text);
+    } catch {
+      value.json = null;
+    }
   }
+  return value.json;
 }
 
 function prettifyName(s) {
@@ -455,6 +488,8 @@ async function detectStacks(dir, entries, files) {
     if (sub) countExtensions(sub, extCount);
   }
 
+  const count = (ext) => extCount[ext] || 0;
+
   const dotnet = (entries || []).some(
     (e) => e.isFile() && ['.sln', '.csproj', '.fsproj', '.vbproj'].includes(path.extname(e.name.toLowerCase()))
   );
@@ -462,7 +497,7 @@ async function detectStacks(dir, entries, files) {
   if (hasFile('package.json')) {
     const p = await readJson(dir, files.get('package.json'));
     const deps = collectDeps(p);
-    const isTs = deps.has('typescript') || hasFile('tsconfig.json') || (extCount['.ts'] + extCount['.tsx'] > 0);
+    const isTs = deps.has('typescript') || hasFile('tsconfig.json') || (count('.ts') + count('.tsx') > 0);
     add(isTs ? 'typescript' : 'javascript');
     add('node');
     for (const [dep, key] of DEP_FRAMEWORKS) {
@@ -482,7 +517,7 @@ async function detectStacks(dir, entries, files) {
       if (/pytest/i.test(req)) add('pytest');
     }
   } else if (hasFile('pom.xml') || hasFile('build.gradle') || hasFile('build.gradle.kts') || hasFile('settings.gradle')) {
-    add((extCount['.kt'] + extCount['.kts'] > 0) ? 'kotlin' : 'java');
+    add((count('.kt') + count('.kts') > 0) ? 'kotlin' : 'java');
     add('gradle');
   } else if (dotnet) {
     add('csharp');
@@ -585,6 +620,12 @@ function detectFramework(stacks) {
 }
 
 // ---------- Git (read-only) ----------
+const GIT_SAFE_CONFIG = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=NUL',
+  '-c', 'log.showSignature=false'
+];
+
 // Parse the `## ` header line from `git status --branch`.
 function parseGitBranchLine(info, out) {
   const noCommits = info.match(/^No commits yet on (.+)$/);
@@ -610,13 +651,12 @@ function parseGitBranchLine(info, out) {
 
 async function detectGit(dir) {
   const out = { isRepo: false };
-  let hasGit = false;
-  try { hasGit = fs.existsSync(path.join(dir, '.git')); } catch {}
-  if (!hasGit) return out;
+  if (!(await safeStat(path.join(dir, '.git')))) return out;
 
   out.isRepo = true;
   out.ok = false;
   out.error = false;
+  out.untrusted = false;
   out.branch = null;
   out.detached = false;
   out.upstream = false;
@@ -629,12 +669,11 @@ async function detectGit(dir) {
   out.lastCommitDate = null;
   out.remote = null;
 
-  // `-c safe.directory=*` bypasses git's "dubious ownership" refusal, which
-  // otherwise makes many repos fail silently and look like a bogus
-  // "detached - Clean". All commands here are read-only.
+  // Git's ownership check stays on. The extra settings stop a repository's own
+  // config from running programs during these read-only commands.
   const run = (args) => execFileAsync(
     'git',
-    ['-C', dir, '-c', 'safe.directory=*', '--no-optional-locks', ...args],
+    ['-C', dir, ...GIT_SAFE_CONFIG, '--no-optional-locks', ...args],
     { timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
   );
 
@@ -654,15 +693,16 @@ async function detectGit(dir) {
       }
     }
     out.dirty = out.changed > 0;
-  } catch {
+  } catch (err) {
     out.error = true;
+    out.untrusted = /dubious ownership|safe\.directory/i.test(String(err.stderr || ''));
   }
 
   // Fallback: read .git/HEAD directly so a branch (and a truthful detached
   // state) is still shown when git itself refuses to run.
   if (!out.branch && !out.detached) {
     try {
-      const head = fs.readFileSync(path.join(dir, '.git', 'HEAD'), 'utf8').trim();
+      const head = (await fsp.readFile(path.join(dir, '.git', 'HEAD'), 'utf8')).trim();
       const ref = head.match(/^ref:\s*refs\/heads\/(.+)$/);
       if (ref) out.branch = ref[1];
       else if (/^[0-9a-f]{40}$/i.test(head)) {
@@ -681,7 +721,7 @@ async function detectGit(dir) {
 
   // Read the remote straight from .git/config (no extra process) when possible.
   try {
-    const cfg = fs.readFileSync(path.join(dir, '.git', 'config'), 'utf8');
+    const cfg = await fsp.readFile(path.join(dir, '.git', 'config'), 'utf8');
     const m = cfg.match(/\[remote\s+"origin"\][^\[]*?\burl\s*=\s*(.+)/i);
     if (m) out.remote = m[1].trim();
   } catch {}
@@ -765,10 +805,43 @@ async function buildProject(dir, entries, opts) {
 
 const MAX_DEPTH = 6;
 const MAX_VISIT = 5000;
+const PROJECT_CONCURRENCY = 6;
+const READDIR_CONCURRENCY = 16;
 
-async function scan(roots, opts) {
+function createLimiter(max) {
+  const waiting = [];
+  let active = 0;
+  return async (task) => {
+    if (active >= max) await new Promise((resolve) => waiting.push(resolve));
+    else active++;
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+const keyOf = (p) => path.resolve(p).toLowerCase();
+
+function isSkippedDir(name) {
+  return name.startsWith('.') || SKIP_DIRS.has(name.toLowerCase());
+}
+
+function isWithin(base, target) {
+  const rel = path.relative(keyOf(base), keyOf(target));
+  return rel === '' || !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));
+}
+
+// Walk each start folder and build every project found beneath it.
+async function walkAll(starts, roots, opts) {
   const out = [];
   const seen = new Set();
+  const rootKeys = new Set((roots || []).map(keyOf));
+  const readLimit = createLimiter(READDIR_CONCURRENCY);
+  const buildLimit = createLimiter(PROJECT_CONCURRENCY);
   let visits = 0;
 
   async function walk(dir, depth) {
@@ -785,29 +858,97 @@ async function scan(roots, opts) {
     seen.add(key);
     visits++;
 
-    const entries = await readEntries(norm);
+    const entries = await readLimit(() => readEntries(norm));
     if (!entries) return;
 
     if (isProjectEntries(entries)) {
-      const p = await buildProject(norm, entries, opts);
-      p.isRoot = depth === 0;
+      const p = await buildLimit(() => buildProject(norm, entries, opts));
+      p.isRoot = rootKeys.has(key);
       out.push(p);
       return; // identified a project — don't descend into its internals
     }
 
-    for (const e of entries) {
-      if (!e.isDirectory()) continue;
-      const lower = e.name.toLowerCase();
-      if (SKIP_DIRS.has(lower) || e.name.startsWith('.')) continue;
-      await walk(path.join(norm, e.name), depth + 1);
-    }
+    await Promise.all(
+      entries
+        .filter((e) => e.isDirectory() && !isSkippedDir(e.name))
+        .map((e) => walk(path.join(norm, e.name), depth + 1))
+    );
   }
 
-  for (const root of roots || []) {
-    await walk(root, 0);
-  }
-
-  return out;
+  await Promise.all(starts.map((s) => walk(s.dir, s.depth)));
+  return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-module.exports = { scan, detectGit };
+async function scan(roots, opts) {
+  generation++;
+  const list = roots || [];
+  return walkAll(list.map((dir) => ({ dir, depth: 0 })), list, opts);
+}
+
+// Decide which folder, if any, must be walked again because of one change.
+async function targetFor(change, roots, known) {
+  const changed = path.resolve(change.path);
+  const longest = (list) =>
+    list.filter((b) => isWithin(b, changed)).sort((a, b) => b.length - a.length)[0];
+
+  const root = longest(roots);
+  if (!root) return null;
+  const depthOf = (dir) => path.relative(root, dir).split(path.sep).filter(Boolean).length;
+
+  // Inside a known project: only that project needs rebuilding.
+  const owner = longest(known);
+  if (owner) return { dir: owner, depth: depthOf(owner) };
+
+  const parts = path.relative(root, changed).split(path.sep).filter(Boolean);
+  if (!parts.length) return { dir: path.resolve(root), depth: 0 };
+  const holdsProjects = (dir) => known.some((k) => isWithin(dir, k));
+
+  // Windows reports a folder as "changed" when its contents change. For a
+  // folder that only groups projects, the more specific event says enough.
+  if (change.type === 'change' && holdsProjects(changed)) return null;
+
+  // Walk down from the root to the first folder that holds no known project, so
+  // a new project is judged from its top folder and not from a subfolder.
+  let dir = path.resolve(root);
+  for (let i = 0; i < parts.length; i++) {
+    const parent = dir;
+    dir = path.join(dir, parts[i]);
+    const last = i === parts.length - 1;
+    if (holdsProjects(dir) && !last) continue;
+    const st = await safeStat(dir);
+    if (st && st.isDirectory()) {
+      return isSkippedDir(parts[i]) ? null : { dir, depth: i + 1 };
+    }
+    // Something vanished: forget whatever was known beneath it.
+    if (!st && holdsProjects(dir)) return { dir, depth: i + 1 };
+    // A file (or a removed one) can turn its folder into a project.
+    const entries = await readEntries(parent);
+    return isProjectEntries(entries) ? { dir: parent, depth: i } : null;
+  }
+  return null;
+}
+
+// Rescan only what the changed paths affect. The caller replaces every known
+// project inside one of the returned targets with the returned projects.
+async function refresh(request, opts) {
+  generation++;
+  const roots = request.roots || [];
+  const known = request.known || [];
+  const found = [];
+  for (const change of request.changes || []) {
+    const target = await targetFor(change, roots, known);
+    if (target) found.push(target);
+  }
+
+  // Drop duplicates and folders already covered by another target.
+  found.sort((a, b) => a.dir.length - b.dir.length);
+  const targets = [];
+  for (const t of found) {
+    if (!targets.some((u) => isWithin(u.dir, t.dir))) targets.push(t);
+  }
+
+  const projects = await walkAll(targets, roots, opts);
+  return { targets: targets.map((t) => t.dir), projects };
+}
+
+module.exports = { scan, refresh, detectGit };

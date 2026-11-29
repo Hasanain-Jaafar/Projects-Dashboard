@@ -23,7 +23,6 @@ const state = {
   statuses: {},
   filters: { status: "all", git: "all", fav: false, tags: new Set() },
   editor: null,
-  scanning: false,
 };
 
 /* ---------- helpers ---------- */
@@ -227,6 +226,7 @@ function gitStatusParts(p) {
   if (!g.isRepo) return null;
   return {
     unavailable: !g.ok,
+    untrusted: !!g.untrusted,
     branch: g.detached
       ? g.branch
         ? "detached @ " + g.branch
@@ -239,6 +239,9 @@ function gitStatusParts(p) {
   };
 }
 
+const UNTRUSTED_HINT =
+  "Git does not trust this folder's owner. If you trust it, run: git config --global --add safe.directory <folder>";
+
 // Card git line: branch, coloured change count (clickable), ahead/behind.
 function gitLineHtml(p) {
   const s = gitStatusParts(p);
@@ -248,7 +251,8 @@ function gitLineHtml(p) {
     const label = s.branch
       ? `${esc(s.branch)} \u00b7 status unavailable`
       : "Git unavailable";
-    return `<span class="card-git" title="Git could not read this repository">${icon}<span class="git-unavailable">${label}</span></span>`;
+    const why = s.untrusted ? UNTRUSTED_HINT : "Git could not read this repository";
+    return `<span class="card-git" title="${esc(why)}">${icon}<span class="git-unavailable">${label}</span></span>`;
   }
   const parts = [];
   if (s.branch)
@@ -515,7 +519,7 @@ function showLoading(on) {
 }
 
 let toastTimer = null;
-function toast(msg, isError) {
+function toast(msg, isError, duration = 2600) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.toggle("error", !!isError);
@@ -523,7 +527,7 @@ function toast(msg, isError) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 2600);
+  }, duration);
 }
 
 function hideContextMenu() {
@@ -664,25 +668,28 @@ function openStatusMenu(anchor, path) {
   positionPopover(menu, anchor);
 }
 
+// Send only the settings this file owns. The main process merges them, so this
+// can never overwrite what extras.js saves.
 async function persistSettings() {
+  searchCache = new WeakMap(); // names, tags or descriptions may have changed
   try {
-    const cur = await bridge.getSettings();
-    await bridge.saveSettings(
-      Object.assign({}, cur, {
-        roots: state.roots,
-        sort: state.sort,
-        view: state.view,
-        ratings: state.ratings,
-        liveUrls: state.liveUrls,
-        favorites: state.favorites,
-        tags: state.tags,
-        notes: state.notes,
-        descriptions: state.descriptions,
-        names: state.names,
-        statuses: state.statuses,
-      }),
-    );
-  } catch {}
+    const r = await bridge.updateSettings({
+      roots: state.roots,
+      sort: state.sort,
+      view: state.view,
+      ratings: state.ratings,
+      liveUrls: state.liveUrls,
+      favorites: state.favorites,
+      tags: state.tags,
+      notes: state.notes,
+      descriptions: state.descriptions,
+      names: state.names,
+      statuses: state.statuses,
+    });
+    if (r && !r.ok) toast("Could not save: " + r.error, true);
+  } catch {
+    toast("Could not save your changes", true);
+  }
 }
 
 /* ---------- icon injection ---------- */
@@ -726,17 +733,69 @@ function injectIcons() {
 
 /* ---------- scanning & rendering ---------- */
 
-async function rescan() {
-  if (state.scanning) return;
-  state.scanning = true;
-  showLoading(true);
-  try {
-    state.projects = await bridge.scan(state.roots);
-  } catch {
-    state.projects = [];
+// Scans run one at a time. A request that arrives while one is running is
+// merged into a single follow-up scan, so no change is ever dropped.
+let scanChain = Promise.resolve();
+let queuedScan = null;
+
+function queueScan(job) {
+  if (queuedScan) {
+    queuedScan.full = queuedScan.full || job.full;
+    queuedScan.loader = queuedScan.loader || job.loader;
+    queuedScan.changes.push(...job.changes);
+    return scanChain;
+  }
+  queuedScan = job;
+  scanChain = scanChain.then(() => {
+    const next = queuedScan;
+    queuedScan = null;
+    return runScan(next).catch(() => {
+      showLoading(false);
+      toast("Could not scan your folders", true);
+    });
+  });
+  return scanChain;
+}
+
+// Scan every folder again.
+function rescan() {
+  return queueScan({ full: true, loader: true, changes: [] });
+}
+
+// Files changed on disk: rescan only what they affect, without the loader.
+function applyChanges(event) {
+  return queueScan({
+    full: !!event.full,
+    loader: false,
+    changes: [...(event.changes || [])],
+  });
+}
+
+const insideFolder = (folder, target) => {
+  const base = folder.toLowerCase().replace(/[\\/]+$/, "");
+  const value = target.toLowerCase();
+  return value === base || value.startsWith(base + "\\");
+};
+
+async function runScan(job) {
+  if (job.loader) showLoading(true);
+  if (job.full) {
+    state.projects = await bridge.scan();
+  } else {
+    const r = await bridge.refreshProjects({
+      known: state.projects.map((p) => p.path),
+      changes: job.changes,
+    });
+    if (!r.targets.length) return;
+    state.projects = state.projects
+      .filter((p) => !r.targets.some((t) => insideFolder(t, p.path)))
+      .concat(r.projects);
   }
   showLoading(false);
-  state.scanning = false;
+  if (state.current) {
+    state.current = findProject(state.current.path) || state.current;
+  }
+  applyCapturedThumbs();
   renderFilterMenu();
   applyFilters();
   captureMissingThumbs();
@@ -744,42 +803,67 @@ async function rescan() {
 
 /* ---------- live-site thumbnail capture ---------- */
 
+const THUMB_BATCH = 10; // the main process handles this many per request
 let thumbsInFlight = false;
 const thumbAttempted = new Set();
+const capturedThumbs = new Map(); // project path -> { url, file }
+
+// Project objects are replaced by every scan, so re-attach what was captured.
+function applyCapturedThumbs() {
+  for (const p of state.projects) {
+    const c = capturedThumbs.get(p.path);
+    p.generatedImage =
+      c && !p.image && c.url === liveUrlFor(p) ? c.file : null;
+  }
+}
+
+const thumbKey = (p) => p.path + "|" + liveUrlFor(p);
 
 async function captureMissingThumbs() {
-  if (state.captureScreenshots === false) return;
-  if (!bridge.captureThumbs || thumbsInFlight) return;
-  const need = state.projects
-    .filter(
-      (p) =>
-        !p.image &&
-        !p.generatedImage &&
-        liveUrlFor(p) &&
-        !thumbAttempted.has(p.path),
-    )
-    .map((p) => ({ path: p.path, url: liveUrlFor(p) }));
-  if (!need.length) return;
-
+  if (thumbsInFlight || !bridge.captureThumbs) return;
   thumbsInFlight = true;
   try {
-    const r = await bridge.captureThumbs(need);
-    for (const n of need) thumbAttempted.add(n.path);
-    if (!r || !r.ok || !r.thumbs) return;
-    let changed = false;
-    for (const [pth, file] of Object.entries(r.thumbs)) {
-      const p = findProject(pth);
-      if (p && !p.image && !p.generatedImage) {
-        p.generatedImage = file;
+    while (state.captureScreenshots !== false) {
+      const batch = state.projects
+        .filter(
+          (p) =>
+            !p.image &&
+            !p.generatedImage &&
+            liveUrlFor(p) &&
+            !thumbAttempted.has(thumbKey(p)),
+        )
+        .slice(0, THUMB_BATCH);
+      if (!batch.length) break;
+
+      const need = batch.map((p) => ({ path: p.path, url: liveUrlFor(p) }));
+      for (const p of batch) thumbAttempted.add(thumbKey(p));
+      const r = await bridge.captureThumbs(need);
+      if (!r || !r.ok || !r.thumbs) break;
+
+      let changed = false;
+      for (const n of need) {
+        const file = r.thumbs[n.path];
+        if (!file) continue;
+        capturedThumbs.set(n.path, { url: n.url, file });
         changed = true;
       }
+      if (changed) {
+        applyCapturedThumbs();
+        applyFilters();
+      }
     }
-    if (changed) applyFilters();
   } catch {
-    for (const n of need) thumbAttempted.add(n.path);
+    /* screenshots are optional */
   } finally {
     thumbsInFlight = false;
   }
+}
+
+function forgetCapturedThumbs() {
+  capturedThumbs.clear();
+  thumbAttempted.clear();
+  applyCapturedThumbs();
+  applyFilters();
 }
 
 // Detected stacks, most common first.
@@ -793,6 +877,10 @@ function stackCounts() {
       b[1] - a[1] || stackMeta(a[0]).label.localeCompare(stackMeta(b[0]).label),
   );
 }
+
+// One shared collator is much faster than localeCompare with options.
+const collator = new Intl.Collator(undefined, { sensitivity: "base" });
+const byName = (a, b) => collator.compare(nameFor(a), nameFor(b));
 
 function comparator() {
   const favFirst = (a, b) => (isFav(b) ? 1 : 0) - (isFav(a) ? 1 : 0);
@@ -810,26 +898,34 @@ function comparator() {
         b.git && b.git.lastCommitDate
           ? Date.parse(b.git.lastCommitDate) || 0
           : 0;
-      return lb - la || nameFor(a).localeCompare(nameFor(b));
+      return lb - la || byName(a, b);
     };
   }
   if (state.sort === "favorites") {
-    return (a, b) =>
-      favFirst(a, b) ||
-      nameFor(a).localeCompare(nameFor(b), undefined, { sensitivity: "base" });
+    return (a, b) => favFirst(a, b) || byName(a, b);
   }
   if (state.sort === "stack") {
     return (a, b) => {
       const la = a.stacks && a.stacks[0] ? stackMeta(a.stacks[0]).label : "";
       const lb = b.stacks && b.stacks[0] ? stackMeta(b.stacks[0]).label : "";
-      return la.localeCompare(lb) || nameFor(a).localeCompare(nameFor(b));
+      return collator.compare(la, lb) || byName(a, b);
     };
   }
-  return (a, b) =>
-    nameFor(a).localeCompare(nameFor(b), undefined, { sensitivity: "base" });
+  return byName;
 }
 
+let searchCache = new WeakMap();
+
 function searchHay(p) {
+  let hay = searchCache.get(p);
+  if (hay === undefined) {
+    hay = buildSearchHay(p);
+    searchCache.set(p, hay);
+  }
+  return hay;
+}
+
+function buildSearchHay(p) {
   const parts = [
     nameFor(p),
     p.name,
@@ -880,9 +976,45 @@ function clearFilters() {
   applyFilters();
 }
 
+// Projects being moved to the Recycle Bin are hidden while Windows works.
+const removingPaths = new Set();
+
+function setRemoving(path, on) {
+  if (on) removingPaths.add(path);
+  else removingPaths.delete(path);
+  applyFilters();
+}
+
+// A folder was deleted, or renamed or moved to `newPath`. Update the added
+// folders to match, and drop the cards that pointed at the old place.
+async function folderRelocated(oldPath, newPath) {
+  const roots = [];
+  let changed = false;
+  for (const root of state.roots) {
+    if (!insideFolder(oldPath, root)) {
+      roots.push(root);
+      continue;
+    }
+    changed = true;
+    if (newPath) roots.push(newPath + root.slice(oldPath.length));
+  }
+  state.roots = roots;
+  state.projects = state.projects.filter(
+    (p) => !insideFolder(oldPath, p.path),
+  );
+  renderFilterMenu();
+  applyFilters();
+  if (changed) {
+    await persistSettings();
+    renderRoots();
+  }
+}
+
 function applyFilters() {
   const q = state.query.trim().toLowerCase();
   let list = state.projects;
+  if (removingPaths.size)
+    list = list.filter((p) => !removingPaths.has(p.path));
   if (q) list = list.filter((p) => searchHay(p).includes(q));
   list = list.filter(matchesFilters);
   if (state.selectedStacks.size) {
@@ -1009,7 +1141,7 @@ function cardHtml(p) {
   const primary = stackMeta((p.stacks && p.stacks[0]) || "");
   const img = p.image || p.generatedImage;
   const thumb = img
-    ? `<img class="lazy" data-src="${esc(bridge.assetUrl(img))}" alt="">`
+    ? `<img loading="lazy" decoding="async" src="${esc(bridge.assetUrl(img))}" alt="">`
     : `<div class="card-fallback" style="--fbg:${primary.bg}">${thumbIconHtml(p)}</div>`;
   const stacks = stacksHtml(p, 8);
   const fav = isFav(p);
@@ -1046,23 +1178,15 @@ function cardHtml(p) {
     : "";
 
   const desc = descFor(p);
-  return `
-    <article class="card" data-path="${esc(p.path)}" tabindex="0" title="Double-click to open in editor">
-      <div class="card-inner">
-        <div class="card-face card-front">
-          <div class="card-thumb">${thumb}</div>
-          <div class="card-front-body">
-            <h3 class="card-title">${esc(nameFor(p))}</h3>
-            ${desc ? `<p class="card-desc">${esc(desc)}</p>` : ""}
-            <div class="card-stacks">${stacks}</div>
-            ${tagsHtml}
-            <div class="card-meta">
-              ${foot}
-              ${metaRow}
-            </div>
-          </div>
-        </div>
-        <div class="card-face card-back">
+  const details = `<div class="card-stacks">${stacks}</div>
+              ${tagsHtml}
+              <div class="card-meta">
+                ${foot}
+                ${metaRow}
+              </div>`;
+  const face =
+    state.view === "list"
+      ? `<div class="card-face card-back">
           <div class="card-thumb card-thumb-list">${thumb}</div>
           <div class="card-body">
             <div class="card-back-head">
@@ -1070,15 +1194,22 @@ function cardHtml(p) {
               ${desc ? `<p class="card-desc card-back-desc">${esc(desc)}</p>` : ""}
             </div>
             <div class="card-back-side">
-              <div class="card-stacks">${stacks}</div>
-              ${tagsHtml}
-              <div class="card-meta">
-                ${foot}
-                ${metaRow}
-              </div>
+              ${details}
             </div>
           </div>
-        </div>
+        </div>`
+      : `<div class="card-face card-front">
+          <div class="card-thumb">${thumb}</div>
+          <div class="card-front-body">
+            <h3 class="card-title">${esc(nameFor(p))}</h3>
+            ${desc ? `<p class="card-desc">${esc(desc)}</p>` : ""}
+              ${details}
+          </div>
+        </div>`;
+  return `
+    <article class="card" data-path="${esc(p.path)}" tabindex="0" title="Double-click to open in editor">
+      <div class="card-inner">
+        ${face}
         <div class="card-back-top">
           <div class="card-actions">
             <button class="card-action" data-action="editor" data-path="${esc(p.path)}" title="Open in editor">${window.iconSvg("code")}</button>
@@ -1088,6 +1219,41 @@ function cardHtml(p) {
         </div>
       </div>
     </article>`;
+}
+
+// Card elements are kept and reused. Only cards whose markup changed are
+// rebuilt, so unchanged images and focus survive searching and sorting.
+const cardCache = new Map(); // project path -> { html, el }
+
+function cardElement(p) {
+  const html = cardHtml(p).trim();
+  let cached = cardCache.get(p.path);
+  if (!cached || cached.html !== html) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    cached = { html, el: template.content.firstElementChild };
+    cardCache.set(p.path, cached);
+  }
+  return cached.el;
+}
+
+function syncGrid(grid, list) {
+  const wanted = list.map(cardElement);
+  const keep = new Set(wanted);
+  for (const child of [...grid.children]) {
+    if (!keep.has(child)) child.remove();
+  }
+  let next = grid.firstElementChild;
+  for (const el of wanted) {
+    if (el === next) next = next.nextElementSibling;
+    else grid.insertBefore(el, next);
+  }
+  if (cardCache.size > state.projects.length) {
+    const live = new Set(state.projects.map((p) => p.path));
+    for (const key of cardCache.keys()) {
+      if (!live.has(key)) cardCache.delete(key);
+    }
+  }
 }
 
 function renderCards(list) {
@@ -1108,12 +1274,11 @@ function renderCards(list) {
 
   const emptyBtn = document.getElementById("empty-add");
 
+  syncGrid(grid, list);
   if (list.length) {
-    grid.innerHTML = list.map(cardHtml).join("");
     grid.hidden = false;
     empty.hidden = true;
   } else {
-    grid.innerHTML = "";
     grid.hidden = true;
     empty.hidden = false;
     emptyBtn.hidden = false;
@@ -1151,35 +1316,6 @@ function renderCards(list) {
   else
     tc.textContent = `${state.projects.length} project${state.projects.length === 1 ? "" : "s"}`;
 
-  observeLazy();
-}
-
-/* ---------- lazy image loading ---------- */
-
-let lazyObserver = null;
-function observeLazy() {
-  if (!("IntersectionObserver" in window)) {
-    document.querySelectorAll("img.lazy").forEach((img) => {
-      img.src = img.dataset.src;
-    });
-    return;
-  }
-  if (!lazyObserver) {
-    lazyObserver = new IntersectionObserver(
-      (entries) => {
-        for (const en of entries) {
-          if (!en.isIntersecting) continue;
-          const img = en.target;
-          img.src = img.dataset.src;
-          lazyObserver.unobserve(img);
-        }
-      },
-      { rootMargin: "240px" },
-    );
-  }
-  document
-    .querySelectorAll("img.lazy")
-    .forEach((img) => lazyObserver.observe(img));
 }
 
 /* ---------- actions ---------- */
@@ -1196,14 +1332,25 @@ function openRepo(path) {
   });
 }
 
+const reportFailure = (fallback) => (r) => {
+  if (r && !r.ok) toast(r.error || fallback, true);
+  else if (r && r.warning) toast(r.warning, false, 9000);
+};
+
+function openEditor(path) {
+  bridge.openInEditor(path).then(reportFailure("Could not open the editor"));
+}
+
 async function handleAction(action, path, el) {
   if (!path) return;
   switch (action) {
     case "open":
-      bridge.openPath(path);
+      bridge.openPath(path).then(reportFailure("Could not open the folder"));
       break;
     case "terminal":
-      bridge.openInTerminal(path);
+      bridge
+        .openInTerminal(path)
+        .then(reportFailure("Could not open a terminal"));
       break;
     case "details": {
       const p = findProject(path);
@@ -1217,8 +1364,7 @@ async function handleAction(action, path, el) {
       openPrompt("folder", path);
       break;
     case "editor":
-      if (window.extras) window.extras.openEditor(path);
-      else bridge.openInEditor(path);
+      openEditor(path);
       break;
     case "git-files":
       openGitFilesMenu(el, path);
@@ -1275,7 +1421,10 @@ async function handleAction(action, path, el) {
 }
 
 function copyPath(path) {
-  bridge.copyText(path).then(() => toast("Path copied"));
+  bridge.copyText(path).then((r) => {
+    if (r && r.ok) toast("Path copied");
+    else toast("Could not copy the path", true);
+  });
 }
 
 /* ---------- detail modal ---------- */
@@ -1368,7 +1517,7 @@ function detailInfoHtml(p) {
       (g.ok === false
         ? infoRow(
             "Working tree",
-            '<span class="muted">Git could not read this repository</span>',
+            `<span class="muted">${esc(g.untrusted ? UNTRUSTED_HINT : "Git could not read this repository")}</span>`,
           )
         : infoRow(
             "Working tree",
@@ -1627,6 +1776,7 @@ function renderRoots() {
 
 function openSettings() {
   renderRoots();
+  mountAppInfo();
   document.getElementById("settings-hint").textContent =
     "Projects are detected from these folders. Subfolders that look like a code project appear as cards.";
   document.getElementById("settings-overlay").hidden = false;
@@ -1636,6 +1786,152 @@ function openSettings() {
 function closeSettings() {
   document.getElementById("settings-overlay").hidden = true;
   document.body.style.overflow = "";
+}
+
+/* ---------- about & updates ---------- */
+
+const updateUi = {
+  state: "idle",
+  version: null,
+  percent: 0,
+  autoInstall: false,
+};
+
+function setSettingsDot(on) {
+  for (const id of ["btn-settings", "tb-settings"]) {
+    const b = document.getElementById(id);
+    if (b) b.classList.toggle("has-update", !!on);
+  }
+}
+
+function mountAppInfo() {
+  const modal = document.querySelector("#settings-overlay .modal.settings");
+  if (!modal) return;
+  const body = modal.querySelector(".settings-body") || modal;
+  let wrap = document.getElementById("app-info-wrap");
+  if (!wrap) {
+    wrap = document.createElement("div");
+    wrap.id = "app-info-wrap";
+    wrap.innerHTML =
+      '<div class="settings-section">' +
+      '<div class="settings-label">App version</div>' +
+      '<div class="version-row">' +
+      '<span class="version-value" id="settings-version">\u2014</span>' +
+      '<button class="ghost-btn" id="update-check-btn">Check for updates</button>' +
+      "</div>" +
+      '<button class="primary-btn update-btn" id="update-restart-btn" hidden></button>' +
+      '<p class="settings-hint update-status" id="update-status"></p>' +
+      "</div>" +
+      '<div class="settings-section about-section">' +
+      '<div class="settings-label">About</div>' +
+      '<p class="about-text">Projects Dashboard is a glassy dashboard for your local code projects. It scans the folders you choose and shows each project as a card \u2014 stacks, Git status, tags, notes and difficulty \u2014 and keeps everything on your machine. Built with Electron.</p>' +
+      "</div>";
+  }
+  if (wrap.parentElement !== body) body.appendChild(wrap);
+
+  if (!wrap.dataset.wired) {
+    wrap.dataset.wired = "1";
+    document
+      .getElementById("update-check-btn")
+      .addEventListener("click", () => {
+        renderUpdate({ state: "checking" });
+        bridge.checkForUpdates().then((r) => {
+          if (!r || !r.ok)
+            renderUpdate({
+              state: "error",
+              message: (r && r.error) || "Update check failed",
+            });
+        });
+      });
+    document
+      .getElementById("update-restart-btn")
+      .addEventListener("click", onUpdateRestart);
+  }
+
+  bridge
+    .getAppInfo()
+    .then((i) => {
+      if (i && i.version) {
+        updateUi.appVersion = i.version;
+        const el = document.getElementById("settings-version");
+        if (el) el.textContent = "v" + i.version;
+      }
+      renderUpdate(updateUi);
+    })
+    .catch(() => {});
+}
+
+function renderUpdate(s) {
+  if (s && s.state) Object.assign(updateUi, s);
+  const st = updateUi.state;
+  const statusEl = document.getElementById("update-status");
+  const btn = document.getElementById("update-restart-btn");
+  if (!btn) return;
+
+  let label = "Update & Restart";
+  let status = "";
+  let show = false;
+  let disabled = false;
+  if (st === "checking") {
+    status = "Checking for updates\u2026";
+  } else if (st === "none") {
+    status =
+      "You're on the latest version" +
+      (updateUi.appVersion ? " (v" + updateUi.appVersion + ")" : "") +
+      ".";
+  } else if (st === "available") {
+    show = true;
+    status = "Version " + (updateUi.version || "") + " is available.";
+  } else if (st === "downloading") {
+    show = true;
+    disabled = true;
+    label = "Updating\u2026 " + (updateUi.percent || 0) + "%";
+    status = "Downloading update\u2026 " + (updateUi.percent || 0) + "%";
+  } else if (st === "ready") {
+    show = true;
+    status = "Update ready \u2014 restart to finish.";
+  } else if (st === "error") {
+    status = (updateUi.message || "Update failed") + ".";
+  }
+
+  btn.hidden = !show;
+  btn.disabled = disabled;
+  btn.textContent = label;
+  if (statusEl) statusEl.textContent = status;
+  if (st === "available" || st === "downloading" || st === "ready")
+    setSettingsDot(true);
+}
+
+async function onUpdateRestart() {
+  if (updateUi.state === "ready") {
+    bridge.installUpdate();
+    return;
+  }
+  updateUi.autoInstall = true;
+  renderUpdate({ state: "downloading", percent: 0 });
+  const r = await bridge.downloadUpdate();
+  if (!r || !r.ok) {
+    updateUi.autoInstall = false;
+    renderUpdate({
+      state: "error",
+      message: (r && r.error) || "Download failed",
+    });
+  }
+}
+
+function handleUpdateStatus(s) {
+  if (!s) return;
+  if (
+    s.state === "available" ||
+    s.state === "downloading" ||
+    s.state === "ready"
+  )
+    setSettingsDot(true);
+  if (s.state === "ready" && updateUi.autoInstall) {
+    bridge.installUpdate();
+    return;
+  }
+  renderUpdate(s);
 }
 
 async function addFolder() {
@@ -1725,6 +2021,7 @@ function showContextMenu(x, y, path) {
 function setView(v) {
   state.view = v;
   applyViewClass();
+  applyFilters();
   persistSettings();
 }
 
@@ -1863,7 +2160,16 @@ function setupListeners() {
   if (refreshBtn) refreshBtn.addEventListener("click", () => rescan());
 
   // Auto-detect: the main process watches the projects folders and notifies us on changes.
-  if (bridge.onProjectsChanged) bridge.onProjectsChanged(() => rescan());
+  if (bridge.onProjectsChanged) bridge.onProjectsChanged(applyChanges);
+
+  // Rest the looping animations while the window is not being used.
+  const setInactive = (on) =>
+    document.body.classList.toggle("app-inactive", on);
+  window.addEventListener("blur", () => setInactive(true));
+  window.addEventListener("focus", () => setInactive(false));
+
+  // Auto-update notifications (installed builds).
+  if (bridge.onUpdateStatus) bridge.onUpdateStatus(handleUpdateStatus);
 
   // Frame the folder picker around a single "projects folder".
   const addBtn = document.getElementById("btn-add-folder");
@@ -2113,8 +2419,7 @@ function setupListeners() {
     clearTimeout(clickTimer);
     const p = findProject(card.dataset.path);
     if (!p) return;
-    if (window.extras) window.extras.openEditor(p.path);
-    else bridge.openInEditor(p.path);
+    openEditor(p.path);
   });
 
   document.addEventListener("contextmenu", (e) => {
@@ -2183,14 +2488,16 @@ async function init() {
   } catch {}
 
   setupListeners();
+
+  try {
+    const warning = await bridge.getSettingsWarning();
+    if (warning) toast(warning, true, 12000);
+    else if (sessionStorage.getItem("imported"))
+      toast("Configuration imported");
+    sessionStorage.removeItem("imported");
+  } catch {}
+
   await rescan();
 }
-
-// Load extended features (theme, editor, drag-drop, folder ops) once app.js is ready.
-(() => {
-  const s = document.createElement("script");
-  s.src = "extras.js";
-  document.body.appendChild(s);
-})();
 
 init();

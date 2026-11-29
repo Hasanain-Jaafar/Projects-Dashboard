@@ -3,7 +3,6 @@
   "version": "1.0.0",
   "description": "A glassy, Apple-inspired dashboard for your local code projects",
   "main": "main.js",
-  "desktopName": "projects-dashboard.desktop",
   "author": {
     "name": "Projects Dashboard",
     "email": "dev@projects-dashboard.local"
@@ -12,10 +11,10 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "dist": "electron-builder",
+    "dist": "electron-builder --win",
     "dist:win": "electron-builder --win",
-    "dist:linux": "electron-builder --linux",
-    "dist:deb": "electron-builder --linux deb"
+    "dist:portable": "electron-builder --win portable",
+    "release:win": "electron-builder --win --publish always"
   },
   "build": {
     "appId": "com.projectsdashboard.app",
@@ -25,19 +24,27 @@
       "main.js",
       "preload.js",
       "scanner.js",
+      "scan-worker.js",
       "capture.js",
+      "lib/**/*",
       "renderer/**/*",
       "assets/**/*"
     ],
     "directories": {
       "output": "dist"
     },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Hasanain-Jaafar",
+        "repo": "Projects-Dashboard"
+      }
+    ],
     "win": {
       "target": [
-        "nsis",
-        "portable"
+        "nsis"
       ],
-      "icon": "assets/icon-256.png"
+      "icon": "assets/icon.ico"
     },
     "nsis": {
       "oneClick": false,
@@ -46,33 +53,23 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
     },
-    "linux": {
-      "target": [
-        "deb",
-        "AppImage"
-      ],
-      "icon": "assets/icon-256.png",
-      "category": "Utility",
-      "syncDesktopName": true,
-      "synopsis": "A glassy dashboard for your local code projects",
-      "description": "A glassy, Apple-inspired dashboard for your local code projects."
-    },
-    "deb": {
-      "depends": [
-        "libgtk-3-0",
-        "libnotify4",
-        "libnss3",
-        "libxss1",
-        "libxtst6",
-        "xdg-utils",
-        "libatspi2.0-0",
-        "libsecret-1-0",
-        "libappindicator3-1"
-      ]
+    "electronLanguages": [
+      "en-US"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
     }
   },
   "devDependencies": {
-    "electron": "^30.0.0",
+    "electron": "^45.5.0",
     "electron-builder": "^26.15.3"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.9"
   }
 }

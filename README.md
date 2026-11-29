@@ -1,6 +1,6 @@
 # Projects Dashboard
 
-A glassy, Apple-inspired desktop dashboard for your local code project — a fast
+A glassy, Apple-inspired Windows desktop dashboard for your local code project — a fast
 personal command center for finding, understanding, and opening your work.
 Built with Electron: frameless window, pastel glassmorphism, and
 SF-Symbol-style icons.
@@ -40,17 +40,33 @@ npm install
 npm start
 ```
 
+Windows only. `npm run dist` builds the installer (the version that can update
+itself). `npm run dist:portable` builds a portable copy, which unpacks on every
+launch and does not auto-update. Press F12 in a development run for developer
+tools.
+
 ## How it works
 
 | File         | Purpose                                                                                                         |
 | ------------ | --------------------------------------------------------------------------------------------------------------- |
-| `main.js`    | Main process: frameless window, `local://` image protocol, filesystem / Git / process IPC, settings persistence |
-| `scanner.js` | Walks your folders, detects projects, extracts metadata and read-only Git status                                |
-| `preload.js` | Safe `window.api` bridge (context isolation enabled)                                                            |
-| `renderer/`  | The glassy UI: `index.html`, `styles.css`, `icons.js`, `app.js`, `extras.js`                                    |
+| `main.js`    | Main process: window, tray, IPC, `local://` image protocol, security rules                                      |
+| `lib/`       | Settings storage, safe folder operations, file watcher, editor/terminal launch, image cache, scanner process    |
+| `scanner.js` | Walks your folders, detects projects, extracts metadata and read-only Git status (runs in its own process)      |
+| `preload.js` | Sandboxed `window.api` bridge (context isolation enabled)                                                       |
+| `renderer/`  | The glassy UI: `index.html`, `styles.css`, `icons.js`, `theme-boot.js`, `app.js`, `extras.js`                   |
 
-All filesystem, Git, and process work happens in the main process; the renderer
-only gets a small, explicit API through `preload.js`.
+Scanning runs in a separate utility process, and a file change rescans only the
+affected folder (changes wait while the window is hidden or minimized). The
+renderer only gets a small, explicit API through `preload.js`, and file actions
+are limited to your project folders.
+
+### Safety
+
+- **Settings** are saved atomically with a backup (`settings.json.bak`). A
+  damaged file is kept aside and the backup is restored.
+- **Git ownership:** if Git does not trust a repository's owner, its card shows
+  "status unavailable". If you trust the folder, run
+  `git config --global --add safe.directory <folder>`.
 
 ## Usage tips
 

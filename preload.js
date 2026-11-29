@@ -1,24 +1,37 @@
 "use strict";
 
+// Runs sandboxed: only the "electron" module may be required here.
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 // Convert an absolute filesystem path into a URL served by the main process.
 const assetUrl = (p) => "local://asset/" + encodeURIComponent(p);
 
-contextBridge.exposeInMainWorld("api", {
-  platform: process.platform,
+// A value the main process passed on the command line.
+const argValue = (name) => {
+  const prefix = `--${name}=`;
+  const arg = process.argv.find((a) => a.startsWith(prefix));
+  return arg ? arg.slice(prefix.length) : "";
+};
 
+contextBridge.exposeInMainWorld("api", {
   assetUrl,
 
-  // Settings
+  initialAppearance: {
+    theme: argValue("initial-theme"),
+    accent: argValue("initial-accent"),
+  },
+
+  // Settings: send only what changed, the main process merges it.
   getSettings: () => ipcRenderer.invoke("settings:get"),
-  saveSettings: (s) => ipcRenderer.invoke("settings:set", s),
+  updateSettings: (patch) => ipcRenderer.invoke("settings:update", patch),
+  getSettingsWarning: () => ipcRenderer.invoke("settings:warning"),
   exportSettings: () => ipcRenderer.invoke("settings:export"),
   importSettings: () => ipcRenderer.invoke("settings:import"),
 
   // Scanning
   chooseFolder: (multi) => ipcRenderer.invoke("folder:choose", multi),
-  scan: (roots) => ipcRenderer.invoke("projects:scan", roots),
+  scan: () => ipcRenderer.invoke("projects:scan"),
+  refreshProjects: (request) => ipcRenderer.invoke("projects:refresh", request),
 
   // Clipboard
   copyText: (text) => ipcRenderer.invoke("clipboard:write", text),
@@ -42,17 +55,25 @@ contextBridge.exposeInMainWorld("api", {
 
   // Editors
   detectEditors: () => ipcRenderer.invoke("editor:detect"),
-  openInEditor: (dir, editor, command) =>
-    ipcRenderer.invoke("editor:open", { dir, editor, command }),
+  openInEditor: (dir) => ipcRenderer.invoke("editor:open", dir),
 
-  // Theme
-  getSystemTheme: () => ipcRenderer.invoke("theme:get"),
+  // Events
   onSystemThemeChange: (cb) =>
     ipcRenderer.on("theme:system-changed", (e, v) => cb(v)),
-  onProjectsChanged: (cb) => ipcRenderer.on("projects:changed", () => cb()),
+  onProjectsChanged: (cb) =>
+    ipcRenderer.on("projects:changed", (e, v) => cb(v)),
 
-  // Drag & drop helper
-  getPathForFile: (file) => webUtils.getPathForFile(file),
+  // App info & auto-update
+  getAppInfo: () => ipcRenderer.invoke("app:info"),
+  checkForUpdates: () => ipcRenderer.invoke("update:check"),
+  downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  installUpdate: () => ipcRenderer.invoke("update:install"),
+  onUpdateStatus: (cb) => ipcRenderer.on("update:status", (e, v) => cb(v)),
+
+  // Drag & drop: the real path is read here from a real dropped file, so the
+  // page cannot make one up.
+  addDroppedFolder: (file) =>
+    ipcRenderer.invoke("folder:dropped", webUtils.getPathForFile(file)),
 
   // Shell
   openPath: (p) => ipcRenderer.invoke("shell:open-path", p),

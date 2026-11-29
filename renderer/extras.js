@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Extended features — loaded after app.js (injected by app.js).
+ * Extended features — loaded after app.js (see index.html).
  * Reuses app.js globals: state, toast, rescan.
  * Adds: theme (light/dark/system) + accent picker, editor action,
  * drag-and-drop folders, config export/import, folder rename/move/recycle.
@@ -41,7 +41,11 @@
 
   function paintThemeButton() {
     const btn = document.getElementById('tb-theme');
-    if (btn) btn.innerHTML = window.iconSvg(document.documentElement.dataset.theme === 'dark' ? 'moon' : 'sun');
+    if (!btn) return;
+    // The icon shows the mode a click switches to.
+    const dark = document.documentElement.dataset.theme === 'dark';
+    btn.innerHTML = window.iconSvg(dark ? 'sun' : 'moon');
+    btn.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
   }
 
   function buildTitlebarButtons() {
@@ -52,7 +56,6 @@
     const themeBtn = document.createElement('button');
     themeBtn.className = 'tb-btn';
     themeBtn.id = 'tb-theme';
-    themeBtn.title = 'Toggle light / dark';
     themeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       settings.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -82,10 +85,10 @@
     document.documentElement.style.setProperty('--accent-soft', a.soft);
   }
 
+  // Only the settings this file owns; the main process merges them.
   async function persist() {
     try {
-      const cur = await b.getSettings();
-      await b.saveSettings(Object.assign({}, cur, {
+      const r = await b.updateSettings({
         theme: settings.theme,
         accent: settings.accent,
         editor: settings.editor,
@@ -94,8 +97,11 @@
         gitEnabled: settings.gitEnabled,
         captureScreenshots: settings.captureScreenshots,
         density: settings.density
-      }));
-    } catch {}
+      });
+      if (r && !r.ok) toast('Could not save: ' + r.error, true);
+    } catch {
+      toast('Could not save your settings', true);
+    }
   }
 
   // ---------- confirm modal ----------
@@ -195,14 +201,20 @@
     const name = await promptInput({ title: 'Rename folder', value: base, confirmLabel: 'Rename' });
     if (name === null || !name || name === base) return;
     const r = await b.renamePath(targetPath, name);
-    if (r && r.ok) { toast('Renamed'); await rescan(); }
-    else toast((r && r.error) || 'Rename failed', true);
+    if (r && r.ok) {
+      toast('Renamed');
+      await folderRelocated(targetPath, r.path);
+      await rescan();
+    } else toast((r && r.error) || 'Rename failed', true);
   }
 
   async function move(targetPath) {
     const r = await b.movePath(targetPath);
-    if (r && r.ok) { toast('Moved'); await rescan(); }
-    else if (r && !r.canceled) toast((r && r.error) || 'Move failed', true);
+    if (r && r.ok) {
+      toast('Moved');
+      await folderRelocated(targetPath, r.path);
+      await rescan();
+    } else if (r && !r.canceled) toast((r && r.error) || 'Move failed', true);
   }
 
   async function remove(targetPath) {
@@ -212,14 +224,22 @@
       message: '"' + baseName(targetPath) + '" and everything inside it will be moved to the Recycle Bin.'
     });
     if (!ok) return;
-    const r = await b.trashPath(targetPath);
-    if (r && r.ok) { toast('Moved to Recycle Bin'); await rescan(); }
-    else toast((r && r.error) || 'Delete failed', true);
-  }
-
-  async function openEditor(targetPath) {
-    const r = await b.openInEditor(targetPath, settings.editor, settings.editorCommand);
-    if (r && !r.ok) toast(r.error || 'No editor found', true);
+    // A large folder can take Windows several seconds, so hide it right away.
+    if (state.current && state.current.path === targetPath) closeDetail();
+    setRemoving(targetPath, true);
+    toast('Moving "' + baseName(targetPath) + '" to the Recycle Bin…', false, 60000);
+    let r = null;
+    try {
+      r = await b.trashPath(targetPath);
+      if (r && r.ok) {
+        await folderRelocated(targetPath, null);
+        toast('Moved to Recycle Bin');
+      }
+    } finally {
+      // On failure the card comes back.
+      setRemoving(targetPath, false);
+      if (!r || !r.ok) toast((r && r.error) || 'Delete failed', true, 6000);
+    }
   }
 
   // ---------- settings UI ----------
@@ -251,7 +271,7 @@
 
     body.appendChild(section('Editor',
       '<select class="settings-select" id="ext-editor"></select>' +
-      '<input class="prompt-input settings-input" id="ext-editor-cmd" type="text" placeholder="Custom command (optional)" spellcheck="false" />'));
+      '<input class="prompt-input settings-input" id="ext-editor-cmd" type="text" placeholder="Editor program, e.g. code (leave empty to use the list)" spellcheck="false" />'));
 
     body.appendChild(section('Project detection',
       '<label class="toggle-row"><span>Detect Git status</span>' +
@@ -312,10 +332,10 @@
     body.querySelector('#ext-editor-cmd').addEventListener('change', (e) => { settings.editorCommand = e.target.value.trim(); persist(); });
     body.querySelector('#ext-tray').addEventListener('change', (e) => { settings.closeToTray = e.target.checked; persist(); });
 
-    body.querySelector('#ext-git').addEventListener('change', (e) => {
+    body.querySelector('#ext-git').addEventListener('change', async (e) => {
       settings.gitEnabled = e.target.checked;
-      persist();
-      if (window.rescan) window.rescan();
+      await persist();
+      rescan();
     });
 
     body.querySelector('#ext-density').addEventListener('click', (e) => {
@@ -332,16 +352,19 @@
       toast('Project metadata refreshed');
     });
 
-    body.querySelector('#ext-thumbs').addEventListener('change', (e) => {
+    body.querySelector('#ext-thumbs').addEventListener('change', async (e) => {
       settings.captureScreenshots = e.target.checked;
-      persist();
-      if (e.target.checked && window.captureMissingThumbs) window.captureMissingThumbs();
+      state.captureScreenshots = e.target.checked;
+      await persist();
+      if (e.target.checked) captureMissingThumbs();
     });
 
     body.querySelector('#ext-clear-thumbs').addEventListener('click', async () => {
       const r = await b.clearThumbs();
-      if (r && r.ok) toast('Screenshot cache cleared');
-      else toast('Could not clear cache', true);
+      if (r && r.ok) {
+        forgetCapturedThumbs();
+        toast('Screenshot cache cleared');
+      } else toast('Could not clear cache', true);
     });
 
     body.querySelector('#ext-export').addEventListener('click', async () => {
@@ -351,8 +374,11 @@
     });
     body.querySelector('#ext-import').addEventListener('click', async () => {
       const r = await b.importSettings();
-      if (r && r.ok) { toast('Configuration imported'); await rescan(); }
-      else if (r && !r.canceled) toast('Import failed', true);
+      // Reload so every part of the window starts from the imported settings.
+      if (r && r.ok) {
+        sessionStorage.setItem('imported', '1');
+        location.reload();
+      } else if (r && !r.canceled) toast(r.error || 'Import failed', true);
     });
 
     b.detectEditors().then((editors) => {
@@ -410,16 +436,14 @@
       depth = 0;
       show(false);
       const files = Array.from(e.dataTransfer.files || []);
-      const paths = [];
-      for (const f of files) {
-        try { const p = b.getPathForFile(f); if (p) paths.push(p); } catch {}
-      }
-      if (!paths.length) return;
       let added = 0;
-      for (const p of paths) if (!state.roots.includes(p)) { state.roots.push(p); added++; }
+      for (const f of files) {
+        let p = null;
+        try { p = await b.addDroppedFolder(f); } catch {}
+        if (p && !state.roots.includes(p)) { state.roots.push(p); added++; }
+      }
       if (!added) return;
-      const cur = await b.getSettings();
-      await b.saveSettings(Object.assign({}, cur, { roots: state.roots }));
+      await persistSettings();
       await rescan();
       toast('Added ' + added + ' folder' + (added > 1 ? 's' : ''));
     });
@@ -450,7 +474,7 @@
     buildTitlebarButtons();
     wireDrop();
 
-    window.extras = { rename, move, remove, openEditor, confirmAction, promptInput };
+    window.extras = { rename, move, remove, confirmAction, promptInput };
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

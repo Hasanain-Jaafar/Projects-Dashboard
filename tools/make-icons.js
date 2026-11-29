@@ -32,8 +32,9 @@ app.whenReady().then(() => {
     const out = img.resize({ width: size, height: size, quality: 'best' });
     fs.writeFileSync(path.join(outDir, `icon-${size}.png`), out.toPNG());
   }
+  require('./make-ico').writeIco(outDir);
   console.log(
-    `icon source: ${src} (${width}x${height}) -> assets/icon-{${sizes.join(',')}}.png`,
+    `icon source: ${src} (${width}x${height}) -> assets/icon-{${sizes.join(',')}}.png + icon.ico`,
   );
   app.exit(0);
 });
